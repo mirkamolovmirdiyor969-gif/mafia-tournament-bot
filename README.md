@@ -9,17 +9,25 @@ Telegram bot that tracks Mafia game wins independently in each group.
 
 The bot counts names only inside the `G'oliblar:` section of completed-game messages. Expected winner line format: `Player Name - Role`.
 
-## Deploy on Render
-Create a **Background Worker** from this GitHub repository:
+## Free deployment
+
+This version uses a Render **Free Web Service** with Telegram webhooks and a Neon PostgreSQL database.
+
+Render settings:
 - Build command: `pip install -r requirements.txt`
 - Start command: `python bot.py`
-- Add environment variable: `BOT_TOKEN` = your BotFather token
+- Plan: `Free`
+- Environment variables:
+  - `BOT_TOKEN`: your BotFather token
+  - `DATABASE_URL`: Neon PostgreSQL connection string (include SSL mode if Neon provides it)
 
-For persistent statistics, attach a persistent disk and set `DB_PATH` to a file on that disk, for example `/var/data/mafia_tournament.sqlite3`. Without a persistent disk, SQLite data may be lost when the worker is redeployed or restarted.
+A Free Render Web Service can sleep after 15 minutes without inbound traffic and may take about a minute to wake up. This can make the first response after a quiet period slower. Free Render filesystems are temporary, so tournament data is stored in PostgreSQL rather than a local SQLite file.
+
+Neon's Free plan currently requires no credit card and includes 1 GB storage and 100 compute-hours per project. Keep usage within the free limits.
 
 ## Telegram setup
 1. Add the bot to each Mafia group.
 2. In BotFather, use `/setprivacy` → choose the bot → **Disable**, so it can read game-result messages. Alternatively, make it an administrator.
 3. The bot needs permission to read messages. It does not need permission to delete messages or manage members.
 
-Keep the bot token secret. Never commit it to this repository.
+Keep the bot token and database connection string secret. Never commit them to this repository.
