@@ -282,7 +282,8 @@ async def watch_results(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "Mafia turnir statistikasi bot.\n\n"
+        "Mafia turnir statistikasi bot.\n"
+        "Muallif: Mirdiyor Mirkamolov\n\n"
         "#startturnir — turnirni boshlash (guruh egasi)\n"
         "#endturnir — turnirni yakunlash (guruh egasi)\n\n"
         "Bot o‘yin natijasidagi «G'oliblar:» bo‘limini sanaydi. "
