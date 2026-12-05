@@ -9,5 +9,3 @@ services:
     envVars:
       - key: BOT_TOKEN
         sync: false
-      - key: DATABASE_URL
-        sync: false
