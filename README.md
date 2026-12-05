@@ -1,5 +1,7 @@
 # Mafia Tournament Bot
 
+**Muallif: Mirdiyor Mirkamolov**
+
 Telegram bot that tracks Mafia game wins independently in each group.
 
 ## Commands
