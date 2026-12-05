@@ -1,10 +1,10 @@
+import base64
+import json
 import logging
 import os
 import re
 from datetime import datetime, timezone
 
-import psycopg
-from psycopg.rows import dict_row
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatMemberStatus
 from telegram.ext import (
@@ -17,9 +17,9 @@ from telegram.ext import (
 )
 
 TOKEN = os.environ["BOT_TOKEN"]
-DATABASE_URL = os.environ["DATABASE_URL"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "10000"))
+STATE_MARKER = "MAFIA_TOURNAMENT_STATE_V1:"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,35 +28,64 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-def db():
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+def default_state():
+    return {"active": False, "wins": {}, "seen": []}
 
 
-def init_db():
-    with db() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS tournaments (
-                chat_id BIGINT PRIMARY KEY,
-                chat_title TEXT NOT NULL,
-                started_at TEXT NOT NULL
-            )
-        """)
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS wins (
-                chat_id BIGINT NOT NULL,
-                player_key TEXT NOT NULL,
-                player_name TEXT NOT NULL,
-                wins INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (chat_id, player_key)
-            )
-        """)
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS seen_messages (
-                chat_id BIGINT NOT NULL,
-                message_id BIGINT NOT NULL,
-                PRIMARY KEY (chat_id, message_id)
-            )
-        """)
+def storage_text(state):
+    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii")
+    return (
+        "🏆 Mafia Tournament Bot — ma’lumot saqlash xabari. "
+        "Iltimos, o‘chirmang va pin’dan chiqarmang.\n"
+        f"<tg-spoiler>{STATE_MARKER}{encoded}</tg-spoiler>"
+    )
+
+
+def read_storage(message):
+    if not message or not message.text:
+        return None
+    for line in message.text.splitlines():
+        if line.startswith(STATE_MARKER):
+            try:
+                raw = base64.urlsafe_b64decode(line[len(STATE_MARKER):].encode("ascii"))
+                value = json.loads(raw.decode("utf-8"))
+                if isinstance(value, dict) and "active" in value and "wins" in value:
+                    value.setdefault("seen", [])
+                    return value
+            except Exception:
+                log.exception("Could not read the pinned tournament state")
+                return None
+    return None
+
+
+async def load_state(chat_id, context):
+    chat = await context.bot.get_chat(chat_id)
+    pinned = chat.pinned_message
+    return read_storage(pinned), pinned
+
+
+async def save_state(chat_id, context, state, pinned=None):
+    if pinned and read_storage(pinned) is not None:
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=pinned.message_id,
+            text=storage_text(state),
+            parse_mode="HTML",
+        )
+        return pinned
+
+    sent = await context.bot.send_message(
+        chat_id=chat_id,
+        text=storage_text(state),
+        parse_mode="HTML",
+    )
+    await context.bot.pin_chat_message(
+        chat_id=chat_id,
+        message_id=sent.message_id,
+        disable_notification=True,
+    )
+    return sent
 
 
 async def is_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -73,53 +102,46 @@ async def is_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 async def start_tournament(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
+    message = update.effective_message
     if not chat or chat.type not in ("group", "supergroup"):
-        await update.effective_message.reply_text("Bu buyruq guruh ichida ishlaydi.")
+        await message.reply_text("Bu buyruq guruh ichida ishlaydi.")
         return
     if not await is_owner(update, context):
-        await update.effective_message.reply_text(
-            "Faqat guruh egasi turnirni boshlashi mumkin."
+        await message.reply_text("Faqat guruh egasi turnirni boshlashi mumkin.")
+        return
+
+    try:
+        state, pinned = await load_state(chat.id, context)
+        if state and state.get("active"):
+            await message.reply_text("Bu guruhda turnir allaqachon davom etmoqda.")
+            return
+        state = {"active": True, "wins": {}, "seen": [],
+                 "started_at": datetime.now(timezone.utc).isoformat()}
+        await save_state(chat.id, context, state, pinned)
+    except Exception:
+        log.exception("Could not create or pin tournament storage")
+        await message.reply_text(
+            "Saqlash xabarini pin qila olmadim. Botni guruhga administrator qiling "
+            "va xabarlarni pin qilish huquqini bering, keyin qayta urinib ko‘ring."
         )
         return
 
-    with db() as con:
-        active = con.execute(
-            "SELECT 1 FROM tournaments WHERE chat_id=%s", (chat.id,)
-        ).fetchone()
-        if active:
-            await update.effective_message.reply_text(
-                "Bu guruhda turnir allaqachon davom etmoqda."
-            )
-            return
-        con.execute("DELETE FROM wins WHERE chat_id=%s", (chat.id,))
-        con.execute("DELETE FROM seen_messages WHERE chat_id=%s", (chat.id,))
-        con.execute(
-            "INSERT INTO tournaments (chat_id, chat_title, started_at) VALUES (%s,%s,%s)",
-            (chat.id, chat.title or "Guruh", datetime.now(timezone.utc).isoformat()),
-        )
-
-    await update.effective_message.reply_text(
-        "🏆 Turnir boshlandi! O‘yin natijalari hisobga olinadi."
-    )
+    await message.reply_text("🏆 Turnir boshlandi! O‘yin natijalari hisobga olinadi.")
 
 
 async def end_tournament(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
+    message = update.effective_message
     if not chat or chat.type not in ("group", "supergroup"):
-        await update.effective_message.reply_text("Bu buyruq guruh ichida ishlaydi.")
+        await message.reply_text("Bu buyruq guruh ichida ishlaydi.")
         return
     if not await is_owner(update, context):
-        await update.effective_message.reply_text(
-            "Faqat guruh egasi turnirni yakunlashi mumkin."
-        )
+        await message.reply_text("Faqat guruh egasi turnirni yakunlashi mumkin.")
         return
 
-    with db() as con:
-        active = con.execute(
-            "SELECT 1 FROM tournaments WHERE chat_id=%s", (chat.id,)
-        ).fetchone()
-    if not active:
-        await update.effective_message.reply_text("Bu guruhda faol turnir yo‘q.")
+    state, _ = await load_state(chat.id, context)
+    if not state or not state.get("active"):
+        await message.reply_text("Bu guruhda faol turnir yo‘q.")
         return
 
     keyboard = InlineKeyboardMarkup([[
@@ -132,7 +154,7 @@ async def end_tournament(update: Update, context: ContextTypes.DEFAULT_TYPE):
             callback_data=f"cancel:{chat.id}:{update.effective_user.id}",
         ),
     ]])
-    await update.effective_message.reply_text(
+    await message.reply_text(
         "Turnirni yakunlashni tasdiqlaysiz?", reply_markup=keyboard
     )
 
@@ -156,26 +178,28 @@ async def finish_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Turnirni yakunlash bekor qilindi.")
         return
 
-    with db() as con:
-        rows = con.execute(
-            """
-            SELECT player_name, wins
-            FROM wins
-            WHERE chat_id=%s
-            ORDER BY wins DESC, lower(player_name)
-            """,
-            (chat_id,),
-        ).fetchall()
-        con.execute("DELETE FROM tournaments WHERE chat_id=%s", (chat_id,))
+    state, pinned = await load_state(chat_id, context)
+    if not state or not state.get("active"):
+        await query.edit_message_text(
+            "Turnir holati topilmadi. Saqlash xabari pin qilinganini tekshiring."
+        )
+        return
+
+    rows = sorted(
+        state.get("wins", {}).values(),
+        key=lambda row: (-int(row["wins"]), row["name"].casefold()),
+    )
+    state["active"] = False
+    await save_state(chat_id, context, state, pinned)
 
     if not rows:
         result = "Turnir yakunlandi. Hisoblangan g‘alabalar yo‘q."
     else:
-        top_score = rows[0]["wins"]
-        champions = [row["player_name"] for row in rows if row["wins"] == top_score]
+        top_score = int(rows[0]["wins"])
+        champions = [row["name"] for row in rows if int(row["wins"]) == top_score]
         lines = ["🏆 TURNIR YAKUNLANDI", "", "📊 Yakuniy jadval:"]
         lines.extend(
-            f"{index}. {row['player_name']} — {row['wins']} ta g‘alaba"
+            f"{index}. {row['name']} — {row['wins']} ta g‘alaba"
             for index, row in enumerate(rows, 1)
         )
         lines.extend([
@@ -212,9 +236,11 @@ def extract_winners(message_text: str):
         if not match:
             continue
         name = match.group(1).strip().strip("•*- ")
-        if name and name.casefold() not in {
-            "no one", "никто", "hech kim"
-        } and name.casefold() not in {item.casefold() for item in winners}:
+        if (
+            name
+            and name.casefold() not in {"no one", "никто", "hech kim"}
+            and name.casefold() not in {item.casefold() for item in winners}
+        ):
             winners.append(name)
     return winners
 
@@ -230,36 +256,26 @@ async def watch_results(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not winners:
         return
 
-    with db() as con:
-        active = con.execute(
-            "SELECT 1 FROM tournaments WHERE chat_id=%s", (chat.id,)
-        ).fetchone()
-        if not active:
-            return
+    state, pinned = await load_state(chat.id, context)
+    if not state or not state.get("active"):
+        return
 
-        inserted = con.execute(
-            """
-            INSERT INTO seen_messages (chat_id, message_id)
-            VALUES (%s, %s)
-            ON CONFLICT (chat_id, message_id) DO NOTHING
-            RETURNING message_id
-            """,
-            (chat.id, message.message_id),
-        ).fetchone()
-        if not inserted:
-            return
+    seen = state.setdefault("seen", [])
+    if message.message_id in seen:
+        return
 
-        for name in winners:
-            con.execute(
-                """
-                INSERT INTO wins (chat_id, player_key, player_name, wins)
-                VALUES (%s, %s, %s, 1)
-                ON CONFLICT (chat_id, player_key)
-                DO UPDATE SET wins = wins.wins + 1, player_name = EXCLUDED.player_name
-                """,
-                (chat.id, name.casefold(), name),
-            )
+    wins = state.setdefault("wins", {})
+    for name in winners:
+        key = name.casefold()
+        if key in wins:
+            wins[key]["wins"] = int(wins[key]["wins"]) + 1
+            wins[key]["name"] = name
+        else:
+            wins[key] = {"name": name, "wins": 1}
 
+    seen.append(message.message_id)
+    state["seen"] = seen[-3000:]
+    await save_state(chat.id, context, state, pinned)
     log.info("Counted winners in %s: %s", chat.id, winners)
 
 
@@ -269,16 +285,19 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "#startturnir — turnirni boshlash (guruh egasi)\n"
         "#endturnir — turnirni yakunlash (guruh egasi)\n\n"
         "Bot o‘yin natijasidagi «G'oliblar:» bo‘limini sanaydi. "
-        "Xabarlarni ko‘rishi uchun BotFather’da /setprivacy → Disable qiling "
-        "yoki botni guruhga admin qiling."
+        "BotFather’da /setprivacy → Disable qiling. "
+        "Botni administrator qilib, xabarlarni pin qilish huquqini bering. "
+        "Turnir hisobi guruhdagi pin qilingan yashirin saqlash xabarida turadi: "
+        "uni o‘chirmang va pin’dan chiqarmang."
     )
 
 
 def main():
     if not BASE_URL:
-        raise RuntimeError("RENDER_EXTERNAL_URL is missing; deploy this bot as a Render Web Service.")
+        raise RuntimeError(
+            "RENDER_EXTERNAL_URL is missing; deploy this bot as a Render Web Service."
+        )
 
-    init_db()
     application = Application.builder().token(TOKEN).build()
     application.add_handler(CommandHandler("start", help_command))
     application.add_handler(
